@@ -173,9 +173,12 @@ static int replace_string(const char *str, const char *val, const char *rep,
 
 static const char *device_hdmi_product(struct acp_device *dev)
 {
+	const char *product;
+
 	if (dev->n_ports != 1)
 		return NULL;
-	return acp_dict_lookup(&dev->ports[0]->props, SPA_KEY_DEVICE_PRODUCT_NAME);
+	product = acp_dict_lookup(&dev->ports[0]->props, SPA_KEY_DEVICE_PRODUCT_NAME);
+	return (product && product[0] != '\0') ? product : NULL;
 }
 
 static void remember_node_product(struct impl *this, struct acp_device *dev,
@@ -234,7 +237,7 @@ static int emit_node(struct impl *this, struct acp_device *dev)
 
 	info.change_mask = SPA_DEVICE_OBJECT_CHANGE_MASK_PROPS;
 
-	items = alloca((dev->props.n_items + 13) * sizeof(*items));
+	items = alloca((dev->props.n_items + 15) * sizeof(*items));
 	n_items = 0;
 
 	snprintf(card_index, sizeof(card_index), "%d", card->index);
@@ -275,8 +278,11 @@ static int emit_node(struct impl *this, struct acp_device *dev)
 	snprintf(routes, sizeof(routes), "%d", dev->n_ports);
 	items[n_items++] = SPA_DICT_ITEM_INIT("device.routes", routes);
 
-	if ((product = device_hdmi_product(dev)))
+	if ((product = device_hdmi_product(dev))) {
 		items[n_items++] = SPA_DICT_ITEM_INIT(ACP_KEY_HDMI_PRODUCT_NAME, product);
+		items[n_items++] = SPA_DICT_ITEM_INIT(SPA_KEY_NODE_DESCRIPTION, product);
+		items[n_items++] = SPA_DICT_ITEM_INIT("node.nick", product);
+	}
 	remember_node_product(this, dev, product);
 
 	acp_dict_for_each(it, &dev->props)
@@ -464,12 +470,16 @@ static struct spa_pod *build_route(struct spa_pod_builder *b, uint32_t id,
 		return NULL;
 	}
 
+	const char *description = acp_dict_lookup(&p->props, SPA_KEY_DEVICE_PRODUCT_NAME);
+	if (description == NULL || description[0] == '\0')
+		description = p->description;
+
 	spa_pod_builder_push_object(b, &f[0], SPA_TYPE_OBJECT_ParamRoute, id);
 	spa_pod_builder_add(b,
 		SPA_PARAM_ROUTE_index, SPA_POD_Int(p->index),
 		SPA_PARAM_ROUTE_direction,  SPA_POD_Id(direction),
 		SPA_PARAM_ROUTE_name,  SPA_POD_String(p->name),
-		SPA_PARAM_ROUTE_description,  SPA_POD_String(p->description),
+		SPA_PARAM_ROUTE_description,  SPA_POD_String(description),
 		SPA_PARAM_ROUTE_priority,  SPA_POD_Int(p->priority),
 		SPA_PARAM_ROUTE_available,  SPA_POD_Id(p->available),
 		0);
