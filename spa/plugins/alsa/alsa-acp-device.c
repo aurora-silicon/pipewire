@@ -82,6 +82,10 @@ struct impl {
 	struct pollfd pfds[MAX_POLL];
 	int n_pfds;
 	struct spa_source sources[MAX_POLL];
+
+	/* HDMI/DP product name each device's node was last announced with */
+	char **node_product;
+	uint32_t n_node_product;
 };
 
 static int emit_info(struct impl *this, bool full);
@@ -167,6 +171,45 @@ static int replace_string(const char *str, const char *val, const char *rep,
 	return 0;
 }
 
+static const char *device_hdmi_product(struct acp_device *dev)
+{
+	const char *product;
+
+	if (dev->n_ports != 1)
+		return NULL;
+	product = acp_dict_lookup(&dev->ports[0]->props, SPA_KEY_DEVICE_PRODUCT_NAME);
+	return (product && product[0] != '\0') ? product : NULL;
+}
+
+static void remember_node_product(struct impl *this, struct acp_device *dev,
+		const char *product)
+{
+	if (dev->index >= this->n_node_product) {
+		uint32_t n = this->card->n_devices > dev->index ?
+			this->card->n_devices : dev->index + 1;
+		char **np = realloc(this->node_product, n * sizeof(char *));
+		if (np == NULL)
+			return;
+		memset(np + this->n_node_product, 0,
+				(n - this->n_node_product) * sizeof(char *));
+		this->node_product = np;
+		this->n_node_product = n;
+	}
+	free(this->node_product[dev->index]);
+	this->node_product[dev->index] = product ? strdup(product) : NULL;
+}
+
+static void free_node_products(struct impl *this)
+{
+	uint32_t i;
+
+	for (i = 0; i < this->n_node_product; i++)
+		free(this->node_product[i]);
+	free(this->node_product);
+	this->node_product = NULL;
+	this->n_node_product = 0;
+}
+
 static int emit_node(struct impl *this, struct acp_device *dev)
 {
 	struct spa_dict_item *items;
@@ -194,7 +237,7 @@ static int emit_node(struct impl *this, struct acp_device *dev)
 
 	info.change_mask = SPA_DEVICE_OBJECT_CHANGE_MASK_PROPS;
 
-	items = alloca((dev->props.n_items + 13) * sizeof(*items));
+	items = alloca((dev->props.n_items + 15) * sizeof(*items));
 	n_items = 0;
 
 	snprintf(card_index, sizeof(card_index), "%d", card->index);
@@ -235,9 +278,12 @@ static int emit_node(struct impl *this, struct acp_device *dev)
 	snprintf(routes, sizeof(routes), "%d", dev->n_ports);
 	items[n_items++] = SPA_DICT_ITEM_INIT("device.routes", routes);
 
-	if (dev->n_ports == 1 &&
-	    (product = acp_dict_lookup(&dev->ports[0]->props, SPA_KEY_DEVICE_PRODUCT_NAME)))
+	if ((product = device_hdmi_product(dev))) {
 		items[n_items++] = SPA_DICT_ITEM_INIT(ACP_KEY_HDMI_PRODUCT_NAME, product);
+		items[n_items++] = SPA_DICT_ITEM_INIT(SPA_KEY_NODE_DESCRIPTION, product);
+		items[n_items++] = SPA_DICT_ITEM_INIT("node.nick", product);
+	}
+	remember_node_product(this, dev, product);
 
 	acp_dict_for_each(it, &dev->props)
 		items[n_items++] = SPA_DICT_ITEM_INIT(it->key, it->value);
@@ -424,12 +470,16 @@ static struct spa_pod *build_route(struct spa_pod_builder *b, uint32_t id,
 		return NULL;
 	}
 
+	const char *description = acp_dict_lookup(&p->props, SPA_KEY_DEVICE_PRODUCT_NAME);
+	if (description == NULL || description[0] == '\0')
+		description = p->description;
+
 	spa_pod_builder_push_object(b, &f[0], SPA_TYPE_OBJECT_ParamRoute, id);
 	spa_pod_builder_add(b,
 		SPA_PARAM_ROUTE_index, SPA_POD_Int(p->index),
 		SPA_PARAM_ROUTE_direction,  SPA_POD_Id(direction),
 		SPA_PARAM_ROUTE_name,  SPA_POD_String(p->name),
-		SPA_PARAM_ROUTE_description,  SPA_POD_String(p->description),
+		SPA_PARAM_ROUTE_description,  SPA_POD_String(description),
 		SPA_PARAM_ROUTE_priority,  SPA_POD_Int(p->priority),
 		SPA_PARAM_ROUTE_available,  SPA_POD_Id(p->available),
 		0);
@@ -932,12 +982,36 @@ static const struct spa_device_methods impl_device = {
 static void card_props_changed(void *data)
 {
 	struct impl *this = data;
+	struct acp_card *card = this->card;
+	uint32_t i;
+
 	spa_log_info(this->log, "card properties changed");
 
 	this->info.change_mask |= SPA_DEVICE_CHANGE_MASK_PARAMS;
 	this->params[IDX_EnumRoute].user++;
 	this->params[IDX_Route].user++;
 	emit_info(this, false);
+
+	/* The ELD of an HDMI/DP sink often arrives after its node was announced
+	 * (hotplug, or a display that is read after the sound server starts).
+	 * Announce the node again when the sink's product name has changed, so
+	 * the session manager can name it after the monitor. A name that goes
+	 * away (unplug) keeps the node as it is, to avoid churn. */
+	if (card->active_profile_index >= card->n_profiles)
+		return;
+	struct acp_card_profile *pr = card->profiles[card->active_profile_index];
+	for (i = 0; i < pr->n_devices; i++) {
+		struct acp_device *dev = pr->devices[i];
+		const char *product = device_hdmi_product(dev);
+		const char *old = dev->index < this->n_node_product ?
+			this->node_product[dev->index] : NULL;
+
+		if (product == NULL || spa_streq(product, old))
+			continue;
+		spa_log_info(this->log, "device %u: HDMI product '%s' -> '%s', announcing node again",
+				dev->index, old ? old : "", product);
+		emit_node(this, dev);
+	}
 }
 
 static bool has_device(struct acp_card_profile *pr, uint32_t index)
@@ -1168,6 +1242,7 @@ static int impl_clear(struct spa_handle *handle)
 		acp_card_destroy(this->card);
 		this->card = NULL;
 	}
+	free_node_products(this);
 	return 0;
 }
 
