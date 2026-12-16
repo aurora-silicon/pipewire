@@ -328,6 +328,16 @@ impl_add_listener(void *object,
 	return 0;
 }
 
+/* the buffer for a port that has no data: NULL when the plugin accepts that,
+ * else the silence or discard buffer */
+static float *unconnected_data(const struct spa_fga_descriptor *d, unsigned long p, float *data)
+{
+	if ((d->flags & SPA_FGA_DESCRIPTOR_SUPPORTS_NULL_DATA) ||
+	    SPA_FGA_SUPPORTS_NULL_DATA(d->ports[p].flags))
+		return NULL;
+	return data;
+}
+
 static int impl_process(void *object,
 		const void *in[], void *out[], uint32_t n_samples)
 {
@@ -336,23 +346,24 @@ static int impl_process(void *object,
 	uint32_t i, j, n_hndl = graph->n_hndl;
 	struct graph_port *port;
 
+	/* a missing buffer is connected like an unlinked port, so the plugin
+	 * doesn't keep the previous cycle's buffer, which may be gone */
 	for (i = 0, j = 0; i < graph->n_inputs; i++) {
 		while (j < graph->n_input) {
 			port = &graph->input[j++];
-			if (port->desc && in[i])
-				port->desc->connect_port(*port->hndl, port->port, (float*)in[i]);
+			if (port->desc)
+				port->desc->connect_port(*port->hndl, port->port, in[i] ? (float*)in[i] :
+						unconnected_data(port->desc, port->port, impl->silence_data));
 			if (!port->next)
 				break;
 		}
 	}
 	for (i = 0; i < graph->n_outputs; i++) {
-		if (out[i] == NULL)
-			continue;
-
 		port = &graph->output[i];
 		if (port->desc)
-			port->desc->connect_port(*port->hndl, port->port, out[i]);
-		else
+			port->desc->connect_port(*port->hndl, port->port, out[i] ? out[i] :
+					unconnected_data(port->desc, port->port, impl->discard_data));
+		else if (out[i])
 			memset(out[i], 0, n_samples * sizeof(float));
 	}
 	for (i = 0; i < n_hndl; i++) {
@@ -1717,7 +1728,7 @@ static int impl_activate(void *object, const struct spa_dict *props)
 	const struct spa_fga_plugin *p;
 	uint32_t i, j, max_samples = impl->quantum_limit, n_ports;
 	int res;
-	float *sd, *dd, *data, min_latency, max_latency;
+	float *data, min_latency, max_latency;
 	const char *rate, *str;
 
 	if (graph->activated)
@@ -1775,13 +1786,6 @@ static int impl_activate(void *object, const struct spa_dict *props)
 	spa_list_for_each(node, &graph->node_list, link) {
 		desc = node->desc;
 		d = desc->desc;
-		if (d->flags & SPA_FGA_DESCRIPTOR_SUPPORTS_NULL_DATA) {
-			sd = dd = NULL;
-		}
-		else {
-			sd = impl->silence_data;
-			dd = impl->discard_data;
-		}
 		for (i = 0; i < node->n_hndl; i++) {
 			for (j = 0; j < desc->n_input; j++) {
 				port = &node->input_port[j];
@@ -1790,10 +1794,8 @@ static int impl_activate(void *object, const struct spa_dict *props)
 					if ((res = port_ensure_data(link->output, i, max_samples)) < 0)
 						goto error;
 					data = link->output->audio_data[i];
-				} else if (SPA_FGA_SUPPORTS_NULL_DATA(d->ports[port->p].flags)) {
-					data = NULL;
 				} else {
-					data = sd;
+					data = unconnected_data(d, port->p, impl->silence_data);
 				}
 				spa_log_info(impl->log, "connect input port %s[%d]:%s %p",
 						node->name, i, d->ports[port->p].name, data);
@@ -1802,10 +1804,7 @@ static int impl_activate(void *object, const struct spa_dict *props)
 			for (j = 0; j < desc->n_output; j++) {
 				port = &node->output_port[j];
 				if (port->audio_data[i] == NULL) {
-					if (SPA_FGA_SUPPORTS_NULL_DATA(d->ports[port->p].flags))
-						data = NULL;
-					else
-						data = dd;
+					data = unconnected_data(d, port->p, impl->discard_data);
 					spa_log_info(impl->log, "connect output port %s[%d]:%s %p",
 						node->name, i, d->ports[port->p].name, data);
 					d->connect_port(node->hndl[i], port->p, data);
