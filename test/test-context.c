@@ -10,6 +10,7 @@
 
 #include <pipewire/pipewire.h>
 #include <pipewire/global.h>
+#include "pipewire/private.h"
 
 #define TEST_FUNC(a,b,func)	\
 do {				\
@@ -261,12 +262,125 @@ PWTEST(context_support)
 	return PWTEST_PASS;
 }
 
+static void destroy_test_node(struct pw_impl_node *node)
+{
+	node->info.state = PW_NODE_STATE_SUSPENDED;
+	node->pending_state = PW_NODE_STATE_SUSPENDED;
+	pw_impl_node_destroy(node);
+}
+
+PWTEST(context_node_force_quantum)
+{
+	struct pw_main_loop *loop;
+	struct pw_context *context;
+	struct pw_impl_node *node;
+	struct spa_io_position *pos;
+	struct pw_properties *props;
+
+	pw_init(0, NULL);
+
+	loop = pw_main_loop_new(NULL);
+	context = pw_context_new(pw_main_loop_get_loop(loop), NULL, 0);
+	pwtest_ptr_notnull(context);
+
+	/* 1. Node created with force-quantum and force-rate seeds position directly */
+	props = pw_properties_new(
+			PW_KEY_NODE_NAME, "test-driver",
+			PW_KEY_NODE_DRIVER, "true",
+			PW_KEY_NODE_FORCE_QUANTUM, "512",
+			PW_KEY_NODE_FORCE_RATE, "96000",
+			NULL);
+	node = pw_context_create_node(context, props, 0);
+	pwtest_ptr_notnull(node);
+	pos = &node->rt.target.activation->position;
+	pwtest_int_eq(node->target_quantum, 512U);
+	pwtest_bool_true(node->forced_quantum);
+	pwtest_int_eq(pos->clock.duration, 512U);
+	pwtest_int_eq(pos->clock.target_duration, 512U);
+	pwtest_int_eq(node->target_rate.denom, 96000U);
+	pwtest_bool_true(node->forced_rate);
+	pwtest_int_eq(pos->clock.rate.denom, 96000U);
+	pwtest_int_eq(pos->clock.target_rate.denom, 96000U);
+	destroy_test_node(node);
+
+	/* 2. Clamped to [clock_quantum_floor, clock_quantum_limit] */
+	props = pw_properties_new(
+			PW_KEY_NODE_NAME, "test-clamp-low",
+			PW_KEY_NODE_FORCE_QUANTUM, "1",
+			NULL);
+	node = pw_context_create_node(context, props, 0);
+	pwtest_ptr_notnull(node);
+	pwtest_int_eq(node->target_quantum, context->settings.clock_quantum_floor);
+	destroy_test_node(node);
+
+	props = pw_properties_new(
+			PW_KEY_NODE_NAME, "test-clamp-high",
+			PW_KEY_NODE_FORCE_QUANTUM, "999999",
+			NULL);
+	node = pw_context_create_node(context, props, 0);
+	pwtest_ptr_notnull(node);
+	pwtest_int_eq(node->target_quantum, context->settings.clock_quantum_limit);
+	destroy_test_node(node);
+
+	/* 3. Property update while SUSPENDED seeds; while RUNNING leaves target untouched */
+	props = pw_properties_new(
+			PW_KEY_NODE_NAME, "test-update",
+			PW_KEY_NODE_DRIVER, "true",
+			NULL);
+	node = pw_context_create_node(context, props, 0);
+	pwtest_ptr_notnull(node);
+	pos = &node->rt.target.activation->position;
+	pwtest_int_eq(node->target_quantum, context->settings.clock_quantum);
+	pwtest_bool_false(node->forced_quantum);
+
+	node->info.state = PW_NODE_STATE_SUSPENDED;
+	props = pw_properties_new(PW_KEY_NODE_FORCE_QUANTUM, "256", NULL);
+	pw_impl_node_update_properties(node, &props->dict);
+	pw_properties_free(props);
+	pwtest_int_eq(node->target_quantum, 256U);
+	pwtest_bool_true(node->forced_quantum);
+	pwtest_int_eq(pos->clock.duration, 256U);
+	pwtest_int_eq(pos->clock.target_duration, 256U);
+
+	node->info.state = PW_NODE_STATE_RUNNING;
+	props = pw_properties_new(PW_KEY_NODE_FORCE_QUANTUM, "128", NULL);
+	pw_impl_node_update_properties(node, &props->dict);
+	pw_properties_free(props);
+	pwtest_int_eq(node->force_quantum, 128U);
+	pwtest_int_eq(node->target_quantum, 256U);
+	destroy_test_node(node);
+
+	/* 4. Global clock.force-quantum and clock.force-rate take precedence */
+	context->settings.clock_force_quantum = 256;
+	context->settings.clock_force_rate = 44100;
+	props = pw_properties_new(
+			PW_KEY_NODE_NAME, "test-global",
+			PW_KEY_NODE_FORCE_QUANTUM, "512",
+			PW_KEY_NODE_FORCE_RATE, "96000",
+			NULL);
+	node = pw_context_create_node(context, props, 0);
+	pwtest_ptr_notnull(node);
+	pwtest_int_eq(node->target_quantum, 256U);
+	pwtest_bool_false(node->forced_quantum);
+	pwtest_int_eq(node->target_rate.denom, 44100U);
+	pwtest_bool_false(node->forced_rate);
+	destroy_test_node(node);
+
+	pw_context_destroy(context);
+	pw_main_loop_destroy(loop);
+
+	pw_deinit();
+
+	return PWTEST_PASS;
+}
+
 PWTEST_SUITE(context)
 {
 	pwtest_add(context_abi, PWTEST_NOARG);
 	pwtest_add(context_create, PWTEST_NOARG);
 	pwtest_add(context_properties, PWTEST_NOARG);
 	pwtest_add(context_support, PWTEST_NOARG);
+	pwtest_add(context_node_force_quantum, PWTEST_NOARG);
 
 	return PWTEST_PASS;
 }

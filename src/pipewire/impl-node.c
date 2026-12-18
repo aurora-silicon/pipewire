@@ -1321,8 +1321,21 @@ static void check_properties(struct pw_impl_node *node)
 
 	value = pw_properties_get_uint32(node->properties, PW_KEY_NODE_FORCE_QUANTUM, 0);
 	if (node->force_quantum != value) {
-	        node->force_quantum = value;
+		node->force_quantum = value;
 		node->stamp = ++context->stamp;
+		if (value != 0 &&
+		    context->settings.clock_force_quantum == 0 &&
+		    (node->info.state == PW_NODE_STATE_CREATING ||
+		     node->info.state == PW_NODE_STATE_SUSPENDED) &&
+		    node->driver_node == node) {
+			uint32_t q = SPA_CLAMP(value,
+					context->settings.clock_quantum_floor,
+					context->settings.clock_quantum_limit);
+			struct spa_io_position *pos = &node->rt.target.activation->position;
+			node->target_quantum = q;
+			node->forced_quantum = true;
+			pos->clock.duration = pos->clock.target_duration = q;
+		}
 		recalc_reason = "force quantum changed";
 	}
 
@@ -1349,6 +1362,16 @@ static void check_properties(struct pw_impl_node *node)
 					node->info.id, node->force_rate, value);
 		node->force_rate = value;
 		node->stamp = ++context->stamp;
+		if (value != 0 &&
+		    context->settings.clock_force_rate == 0 &&
+		    (node->info.state == PW_NODE_STATE_CREATING ||
+		     node->info.state == PW_NODE_STATE_SUSPENDED) &&
+		    node->driver_node == node) {
+			struct spa_io_position *pos = &node->rt.target.activation->position;
+			node->target_rate = SPA_FRACTION(1, value);
+			node->forced_rate = true;
+			pos->clock.rate = pos->clock.target_rate = node->target_rate;
+		}
 		recalc_reason = "force rate changed";
 	}
 
