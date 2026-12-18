@@ -124,6 +124,22 @@ test('test-spa',
                link_with: pwtest_lib)
 )
 
+filter_graph_process_plugin = shared_module('test-filter-graph-process-plugin',
+    'test-filter-graph-process-plugin.c',
+    include_directories: [configinc, include_directories('../spa/plugins/filter-graph')],
+    name_prefix: '',
+    install: false)
+
+test('test-filter-graph-process',
+    executable('test-filter-graph-process',
+               'test-filter-graph-process.c',
+               include_directories: pwtest_inc,
+               dependencies: [spa_dep],
+               c_args: ['-DPROCESS_PLUGIN="@0@"'.format(filter_graph_process_plugin.full_path())],
+               link_with: [pwtest_lib]),
+    depends: filter_graph_process_plugin
+)
+
 openal_info = find_program('openal-info', required: false)
 if openal_info.found()
     cdata.set_quoted('OPENAL_INFO_PATH', openal_info.full_path())
