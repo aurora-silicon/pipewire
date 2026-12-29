@@ -1047,8 +1047,13 @@ static void device_set_volume_changed(void *data)
 
 	/* CAP v1.0.1 7.3.2.2: spread hw volume to other devices in set */
 	if (member->transport->bap_initiator) {
-		for (i = 0; i < n_members; ++i)
+		for (i = 0; i < n_members; ++i) {
+			/* Multiple CIS on one BlueZ device share a VCS. An echo
+			 * to a sibling can race its pending volume notification. */
+			if (!members[i].transport || members[i].transport->device == member->transport->device)
+				continue;
 			spa_bt_transport_set_volume(members[i].transport, volume_id, t_volume->volume);
+		}
 	}
 
 	node_update_soft_volumes(node, t_volume->volume);
