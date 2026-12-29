@@ -1250,9 +1250,122 @@ bad_property:
 	return -EINVAL;
 }
 
+struct pending_select {
+	struct spa_list link;
+	DBusMessage *m;
+};
+
+static DBusHandlerResult select_properties(struct spa_bt_monitor *monitor,
+		DBusConnection *conn, DBusMessage *m, bool defer);
+
+static void device_process_pending_select(struct spa_bt_device *device, bool cancel)
+{
+	struct spa_bt_monitor *monitor = device->monitor;
+	struct pending_select *p;
+
+	spa_list_consume(p, &device->pending_select_list, link) {
+		spa_list_remove(&p->link);
+		if (monitor->conn != NULL) {
+			if (cancel)
+				reply_with_error(monitor->conn, p->m, "org.bluez.Error.Failed",
+						"Device disconnected");
+			else
+				select_properties(monitor, monitor->conn, p->m, false);
+		}
+		dbus_message_unref(p->m);
+		free(p);
+	}
+}
+
+static int device_defer_select(struct spa_bt_device *device, DBusMessage *m)
+{
+	struct pending_select *p;
+
+	p = calloc(1, sizeof(*p));
+	if (!p)
+		return -errno;
+	p->m = dbus_message_ref(m);
+	spa_list_append(&device->pending_select_list, &p->link);
+
+	spa_log_debug(device->monitor->log, "device %p: deferring SelectProperties "
+			"until device settings are set", device);
+	return 0;
+}
+
+static void free_device_settings(struct spa_bt_device *device)
+{
+	uint32_t i;
+
+	if (device->settings == NULL)
+		return;
+	for (i = 0; i < device->settings->n_items; i++) {
+		struct spa_dict_item *it = (struct spa_dict_item *)&device->settings->items[i];
+		free((void *)it->key);
+		free((void *)it->value);
+	}
+	free((void *)device->settings->items);
+	free((void *)device->settings);
+	device->settings = NULL;
+}
+
+void spa_bt_device_set_settings(struct spa_bt_device *device, const struct spa_dict *info)
+{
+	struct spa_dict_item *items = NULL;
+	struct spa_dict *settings;
+	uint32_t n_items = 0, i, j;
+
+	if (info != NULL) {
+		for (i = 0; i < info->n_items; i++) {
+			const struct spa_dict_item *it = &info->items[i];
+			if (it->key != NULL && strncmp(it->key, "bluez", 5) == 0 &&
+			    it->value != NULL && n_items < 128)
+				n_items++;
+		}
+	}
+	settings = calloc(1, sizeof(*settings));
+	if (settings == NULL)
+		goto out_flush;
+	if (n_items > 0) {
+		items = calloc(n_items, sizeof(*items));
+		if (items == NULL) {
+			free(settings);
+			goto out_flush;
+		}
+		for (i = 0, j = 0; i < info->n_items && j < n_items; i++) {
+			const struct spa_dict_item *it = &info->items[i];
+			char *key, *value;
+
+			if (it->key == NULL || strncmp(it->key, "bluez", 5) != 0 ||
+			    it->value == NULL)
+				continue;
+			key = strdup(it->key);
+			value = strdup(it->value);
+			if (key == NULL || value == NULL) {
+				free(key);
+				free(value);
+				continue;
+			}
+			items[j++] = SPA_DICT_ITEM_INIT(key, value);
+		}
+		settings->items = items;
+		settings->n_items = j;
+	}
+	free_device_settings(device);
+	device->settings = settings;
+
+out_flush:
+	if (!spa_list_is_empty(&device->pending_select_list))
+		device_process_pending_select(device, false);
+}
+
 static DBusHandlerResult endpoint_select_properties(DBusConnection *conn, DBusMessage *m, void *userdata)
 {
-	struct spa_bt_monitor *monitor = userdata;
+	return select_properties(userdata, conn, m, true);
+}
+
+static DBusHandlerResult select_properties(struct spa_bt_monitor *monitor,
+		DBusConnection *conn, DBusMessage *m, bool defer)
+{
 	const char *path;
 	DBusMessageIter args, props, iter;
 	spa_autoptr(DBusMessage) r = NULL;
@@ -1324,6 +1437,13 @@ static DBusHandlerResult endpoint_select_properties(DBusConnection *conn, DBusMe
 	if (parse_endpoint_props(monitor, &iter, &ep->capabilities, &ep->capabilities_len,
 					&ep->metadata, &ep->metadata_len, NULL, &ep->qos) < 0)
 		goto error_invalid;
+
+	/* The session manager may create the device, and set its settings, only
+	 * after the device was added, so wait for them before selecting.
+	 */
+	if (defer && ep->device->added && !ep->device->settings &&
+			device_defer_select(ep->device, m) == 0)
+		return DBUS_HANDLER_RESULT_HANDLED;
 
 	if (ep->qos.locations)
 		spa_scnprintf(locations, sizeof(locations), "%"PRIu32, ep->qos.locations);
@@ -1974,6 +2094,7 @@ static struct spa_bt_device *device_create(struct spa_bt_monitor *monitor, const
 	spa_list_init(&d->transport_list);
 	spa_list_init(&d->codec_switch_list);
 	spa_list_init(&d->set_membership_list);
+	spa_list_init(&d->pending_select_list);
 
 	spa_hook_list_init(&d->listener_list);
 
@@ -1986,6 +2107,7 @@ static struct spa_bt_device *device_create(struct spa_bt_monitor *monitor, const
 
 static void device_clear_sub(struct spa_bt_device *device)
 {
+	device_process_pending_select(device, true);
 	battery_remove(device);
 	spa_bt_device_release_transports(device);
 	device->preferred_codec = NULL;
@@ -2036,6 +2158,7 @@ static void device_free(struct spa_bt_device *device)
 	}
 
 	spa_list_remove(&device->link);
+	free_device_settings(device);
 	free(device->path);
 	free(device->alias);
 	free(device->address);
