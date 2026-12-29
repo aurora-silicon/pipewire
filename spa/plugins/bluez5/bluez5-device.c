@@ -180,10 +180,6 @@ struct impl {
 
 	struct dynamic_node dyn_nodes[MAX_NODES + 2];
 
-#define MAX_SETTINGS 32
-	struct spa_dict_item setting_items[MAX_SETTINGS];
-	struct spa_dict setting_dict;
-
 	struct node nodes[MAX_NODES + 2];
 };
 
@@ -1047,8 +1043,13 @@ static void device_set_volume_changed(void *data)
 
 	/* CAP v1.0.1 7.3.2.2: spread hw volume to other devices in set */
 	if (member->transport->bap_initiator) {
-		for (i = 0; i < n_members; ++i)
+		for (i = 0; i < n_members; ++i) {
+			/* Multiple CIS on one BlueZ device share a VCS. An echo
+			 * to a sibling can race its pending volume notification. */
+			if (!members[i].transport || members[i].transport->device == member->transport->device)
+				continue;
 			spa_bt_transport_set_volume(members[i].transport, volume_id, t_volume->volume);
+		}
 	}
 
 	node_update_soft_volumes(node, t_volume->volume);
@@ -3481,22 +3482,12 @@ static int impl_get_interface(struct spa_handle *handle, const char *type, void 
 static int impl_clear(struct spa_handle *handle)
 {
 	struct impl *this = (struct impl *) handle;
-	const struct spa_dict_item *it;
 
 	emit_remove_nodes(this);
 
 	free(this->supported_codecs);
-	if (this->bt_dev) {
-		this->bt_dev->settings = NULL;
+	if (this->bt_dev)
 		spa_hook_remove(&this->bt_dev_listener);
-	}
-
-	spa_dict_for_each(it, &this->setting_dict) {
-		if(it->key)
-			free((void *)it->key);
-		if(it->value)
-			free((void *)it->value);
-	}
 
 	device_set_clear(this, &this->device_set);
 	return 0;
@@ -3507,31 +3498,6 @@ impl_get_size(const struct spa_handle_factory *factory,
 	      const struct spa_dict *params)
 {
 	return sizeof(struct impl);
-}
-
-static const struct spa_dict*
-filter_bluez_device_setting(struct impl *this, const struct spa_dict *dict)
-{
-	uint32_t n_items = 0;
-	for (uint32_t i = 0
-		; i < dict->n_items && n_items < SPA_N_ELEMENTS(this->setting_items)
-		; i++)
-	{
-		const struct spa_dict_item *it = &dict->items[i];
-		if (it->key != NULL && strncmp(it->key, "bluez", 5) == 0 && it->value != NULL) {
-			char *key = strdup(it->key);
-			char *value = strdup(it->value);
-			if (key == NULL || value == NULL) {
-				free(key);
-				free(value);
-				continue;
-			}
-			this->setting_items[n_items++] =
-				SPA_DICT_ITEM_INIT(key, value);
-		}
-	}
-	this->setting_dict = SPA_DICT_INIT(this->setting_items, n_items);
-	return &this->setting_dict;
 }
 
 static int
@@ -3570,7 +3536,7 @@ impl_init(const struct spa_handle_factory *factory,
 
 	if (info) {
 		int profiles;
-		this->bt_dev->settings = filter_bluez_device_setting(this, info);
+		spa_bt_device_set_settings(this->bt_dev, info);
 
 		if ((str = spa_dict_lookup(info, "bluez5.auto-connect")) != NULL) {
 			if ((profiles = spa_bt_profiles_from_json_array(str)) >= 0)
